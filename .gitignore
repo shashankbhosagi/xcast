@@ -1,3 +1,28 @@
+# Python
 __pycache__/
 *.py[cod]
+.venv/
+venv/
+
+# Test and tool caches
 .cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Debug logs, e.g. from xcast cast --debug
+*.log
+
+# Editors and local settings
+.idea/
+.vscode/
+*.swp
+*~
+.claude/settings.local.json
+
+# OS files
+.DS_Store
+
+# dist/xcast is committed on purpose as the portable executable.

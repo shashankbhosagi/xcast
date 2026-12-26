@@ -1,4 +1,4 @@
-"""X11 region selection and FFmpeg RTP/MPEG-TS output."""
+"""X11 region selection and FFmpeg encoding for RTP/MPEG-TS and MP4 output."""
 
 from dataclasses import dataclass
 import os
@@ -17,9 +17,9 @@ def output(*args):
         raise RuntimeError(f"{args[0]} did not respond") from exc
 
 
-def check_ffmpeg():
-    for flag, required in [("-devices", ("x11grab",)), ("-encoders", ("libx264 ",)),
-                           ("-muxers", ("rtp_mpegts",))]:
+def check_ffmpeg(*muxers, encoders=()):
+    for flag, required in [("-devices", ("x11grab",)), ("-encoders", ("libx264 ", *encoders)),
+                           ("-muxers", muxers or ("rtp_mpegts",))]:
         available = output("ffmpeg", "-hide_banner", flag)
         for name in required:
             if name not in available:
@@ -69,7 +69,8 @@ def monitor():
     return name
 
 
-def command(mode, region, audio, destination):
+def encoder(mode, region, audio, rate, x264_params):
+    """FFmpeg inputs and H.264/AAC encoding shared by both kinds of receiver."""
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
     fps = str(mode.fps)
     size = f"{mode.width}x{mode.height}"
@@ -87,26 +88,72 @@ def command(mode, region, audio, destination):
         else:
             cmd += ["-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
         cmd += ["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "160k",
-                "-af", "aresample=async=1", "-streamid", "1:4352"]
+                "-af", "aresample=async=1"]
     # Keep native desktop pixels when the capture and negotiated mode match.
     if region and (region.width, region.height) != (mode.width, mode.height):
         vf = (f"scale={mode.width}:{mode.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
               f"pad={mode.width}:{mode.height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
         cmd += ["-vf", vf]
-    rate = 12000 if mode.height == 1080 else 4500
-    cmd += [
+    return cmd + [
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
         "-profile:v", "baseline" if mode.profile == 1 else "high",
         "-level:v", "4.0" if mode.level == 4 else "3.1",
         "-preset", "veryfast", "-tune", "zerolatency",
-        "-g", fps, "-bf", "0", "-x264-params", "aud=1:repeat-headers=1:scenecut=0",
+        "-g", fps, "-bf", "0", "-x264-params", x264_params,
         "-b:v", f"{rate}k", "-maxrate", f"{rate}k", "-bufsize", f"{rate//2}k",
+    ]
+
+
+def command(mode, region, audio, destination):
+    rate = 12000 if mode.height == 1080 else 4500
+    cmd = encoder(mode, region, audio, rate, "aud=1:repeat-headers=1:scenecut=0")
+    if audio:
+        cmd += ["-streamid", "1:4352"]
+    return cmd + [
         "-streamid", "0:4113", "-muxdelay", "0", "-flush_packets", "1",
         "-f", "rtp_mpegts", "-rtp_muxer_options", "payload_type=33",
         "-mpegts_muxer_options", "mpegts_pmt_start_pid=256:mpegts_start_pid=4113:pcr_period=20",
         destination,
     ]
-    return cmd
+
+
+def mp4_command(mode, region, audio):
+    """Encode a live fragmented MP4 to stdout."""
+    rate = 8000 if mode.height == 1080 else 4000
+    # The TV buffers by size as well as time. Padding to a constant bitrate
+    # stops a mostly still desktop from falling several seconds further behind.
+    cmd = encoder(mode, region, audio, rate, "nal-hrd=cbr:force-cfr=1:scenecut=0")
+    return cmd + [
+        "-minrate", f"{rate}k", "-movflags", "empty_moov+default_base_moof+frag_keyframe",
+        "-frag_duration", "500000", "-flush_packets", "1", "-f", "mp4", "pipe:1",
+    ]
+
+
+def mirror_rate(mode):
+    return 8000 if mode.height == 1080 else 4000
+
+
+def mirror_commands(mode, region, audio):
+    """Encode video as FLV and audio as Ogg Opus, each to its own stdout.
+
+    Separate processes keep either one from holding the other back.
+    """
+    rate = mirror_rate(mode)
+    video = encoder(mode, region, None, rate, "scenecut=0:ref=1")
+    # A small rate buffer keeps keyframes short enough to arrive in time.
+    video[video.index("-bufsize") + 1] = f"{rate//5}k"
+    video += ["-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"]
+    if not audio:
+        return video, None
+    sound = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
+    if region:
+        sound += ["-f", "pulse", "-fragment_size", "1920", "-i", audio]
+    else:
+        sound += ["-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
+    sound += ["-af", "aresample=async=1", "-c:a", "libopus", "-ac", "2", "-ar", "48000",
+              "-b:a", "128k", "-frame_duration", "10", "-page_duration", "10000",
+              "-flush_packets", "1", "-f", "ogg", "pipe:1"]
+    return video, sound
 
 
 class Sender:

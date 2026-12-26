@@ -12,16 +12,17 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 MARKER = b"xcast Linux Miracast sender"
 PACKAGES = {
-    "apt-get": "install python3 python3-gi gir1.2-nm-1.0 network-manager wpasupplicant dnsmasq-base ffmpeg x11-xserver-utils",
-    "pacman": "-S --needed python python-gobject libnm networkmanager wpa_supplicant dnsmasq ffmpeg xorg-xrandr",
-    "dnf": "install python3 python3-gobject NetworkManager-wifi NetworkManager-libnm wpa_supplicant dnsmasq xrandr",
-    "zypper": "install python3 python3-gobject typelib-1_0-NM-1_0 NetworkManager wpa_supplicant dnsmasq xrandr",
+    "apt-get": "install python3 python3-gi gir1.2-nm-1.0 network-manager wpasupplicant dnsmasq-base ffmpeg x11-xserver-utils avahi-daemon",
+    "pacman": "-S --needed python python-gobject libnm networkmanager wpa_supplicant dnsmasq ffmpeg xorg-xrandr avahi",
+    "dnf": "install python3 python3-gobject NetworkManager-wifi NetworkManager-libnm wpa_supplicant dnsmasq xrandr avahi",
+    "zypper": "install python3 python3-gobject typelib-1_0-NM-1_0 NetworkManager wpa_supplicant dnsmasq xrandr avahi",
 }
 
 
 def prerequisites():
     print("Requires Python 3.9+, PyGObject, libnm with its NM 1.0 typelib, NetworkManager,")
     print("wpa_supplicant with wpa_cli, dnsmasq, xrandr and FFmpeg with libx264 and x11grab.")
+    print("Chromecast discovery also needs Avahi with avahi-daemon running.")
     for manager, args in PACKAGES.items():
         if shutil.which(manager):
             print(f"Suggested packages for {manager} (review before running):")
