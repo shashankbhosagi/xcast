@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Mirror an Xorg desktop to a Miracast TV."""
+"""Mirror an Xorg desktop to a Miracast or Chromecast TV."""
 
 import argparse
+import ipaddress
 import logging
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
 try:
-    from cast import identity, media, network, wfd
+    from cast import chromecast, discovery, identity, media, mirroring, network, wfd
 except (ImportError, ValueError) as exc:
     sys.exit(f"Cannot load xcast ({exc}). Use system Python with PyGObject and the NM 1.0 typelib.")
 
@@ -28,8 +30,8 @@ def doctor(interface):
     ok = True
     print(f"INFO Default Wi-Fi Direct name: {identity.default_name()}")
     try:
-        media.check_ffmpeg()
-        print("OK   FFmpeg with x11grab, libx264 and RTP/MPEG-TS")
+        media.check_ffmpeg("rtp_mpegts", "mp4")
+        print("OK   FFmpeg with x11grab, libx264, RTP/MPEG-TS and MP4")
     except (RuntimeError, OSError) as exc:
         print(f"FAIL {exc}")
         ok = False
@@ -45,6 +47,17 @@ def doctor(interface):
     except (RuntimeError, network.GLib.Error) as exc:
         print(f"FAIL {exc}")
         ok = False
+    try:
+        media.check_ffmpeg("flv", "ogg", encoders=("libopus ",))
+        mirroring.Cipher()
+        print("OK   Chromecast mirroring with libopus and OpenSSL")
+    except (RuntimeError, OSError) as exc:
+        print(f"WARN Chromecast mirroring unavailable. Use --buffered. ({exc})")
+    try:
+        discovery.Browser().close()
+        print("OK   Avahi for Chromecast discovery")
+    except network.GLib.Error as exc:
+        print(f"WARN Chromecast discovery unavailable. Is avahi-daemon running? ({exc.message})")
     for name in ("wpa_supplicant", "wpa_cli", "dnsmasq"):
         if not shutil.which(name):
             print(f"WARN {name} missing. See README for Wi-Fi Direct requirements.")
@@ -55,12 +68,100 @@ def doctor(interface):
     return 0 if ok else 1
 
 
+def is_address(value):
+    try:
+        ipaddress.ip_address(value or "")
+        return True
+    except ValueError:
+        return False
+
+
+def matching(receivers, target):
+    """Filter Chromecasts by exact name, ID or IP address."""
+    if not target:
+        return receivers
+    wanted = target.casefold()
+    found = [tv for tv in receivers if wanted in (tv.name.casefold(), tv.id.casefold(), tv.host)]
+    if len(found) > 1:
+        raise RuntimeError("Several Chromecasts have this name. Use the TV's IP address.")
+    return found
+
+
+def find_chromecasts(browser, seconds, target):
+    print(f"Searching for Chromecasts for {seconds}s.")
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        network.dispatch()
+        # IDs and addresses are unique, so there is no need to wait for duplicates.
+        if target and any(target.casefold() in (tv.id.casefold(), tv.host)
+                          for tv in browser.receivers()):
+            break
+        time.sleep(0.05)
+    return matching(browser.receivers(), target)
+
+
+def set_name(device, args):
+    try:
+        identity.advertise(device.get_iface(), args.name or identity.default_name())
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        if args.name:
+            raise RuntimeError(f"Cannot set requested device name: {exc}") from exc
+        print(f"Warning: {exc} Continuing with the current Wi-Fi Direct name.", file=sys.stderr)
+
+
+def find(args):
+    """Return the libnm client and device, if usable, and all matching receivers."""
+    target = getattr(args, "target", None)
+    client = device = browser = None
+    problems = []
+    use_chromecast = args.protocol != "miracast"
+    # An IP address can only mean a Chromecast.
+    use_miracast = args.protocol != "chromecast" and not (use_chromecast and is_address(target))
+    if use_miracast:
+        try:
+            client, device = network.adapter(args.interface)
+        except (RuntimeError, network.GLib.Error) as exc:
+            if args.protocol == "miracast" or args.interface:
+                raise
+            problems.append(f"Miracast unavailable: {exc}")
+    if use_chromecast:
+        try:
+            browser = discovery.Browser()
+        except network.GLib.Error as exc:
+            problem = f"Chromecast discovery unavailable. Is avahi-daemon running? ({exc.message})"
+            if not device:
+                raise RuntimeError(" ".join(problems + [problem])) from exc
+            problems.append(problem)
+    try:
+        for problem in problems:
+            print(f"Warning: {problem}", file=sys.stderr)
+        if not device:
+            # Receivers answer mDNS within a second or two.
+            return None, None, find_chromecasts(browser, min(args.seconds, 4), target)
+        if args.command == "cast" and not args.keep_name:
+            set_name(device, args)
+        # This dispatches GLib events, so the Avahi browser fills up meanwhile.
+        peers = network.discover(device, args.seconds, target)
+        # A name match on both keeps using Miracast, which has less delay.
+        if browser and not (target and peers):
+            peers = peers + matching(browser.receivers(), target)
+        return client, device, peers
+    finally:
+        if browser:
+            browser.close()
+
+
 def select_peer(peers, args):
     if not peers:
-        raise RuntimeError("No matching peer. Open Miracast on the TV and try ./xcast scan again.")
+        raise RuntimeError("No matching TV. Open Screen Mirroring on a Miracast TV, or check that "
+                           "a Chromecast is on this network, and try xcast scan again.")
     for number, peer in enumerate(peers, 1):
-        label = "WFD" if peer.get_wfd_ies() else "P2P (no WFD data)"
-        print(f"{number:2}  {peer.get_hw_address()}  {label:18} {peer.get_name()!r}")
+        if isinstance(peer, discovery.Chromecast):
+            address, label, name = peer.host, "Chromecast", peer.name
+        else:
+            address, name = peer.get_hw_address(), peer.get_name()
+            label = "Miracast" if peer.get_wfd_ies() else "P2P (no WFD data)"
+        print(f"{number:2}  {address:17}  {label:18} {name!r}")
     if args.command == "scan":
         return None
     if args.target:
@@ -73,28 +174,39 @@ def select_peer(peers, args):
     return peers[int(index) - 1]
 
 
+def check_chromecast(args):
+    if args.buffered:
+        media.check_ffmpeg("mp4")
+    else:
+        media.check_ffmpeg("flv", "ogg", encoders=("libopus ",) if args.audio else ())
+
+
 def run(args):
     if args.command == "doctor":
         return doctor(args.interface)
     if args.command == "cast":
-        media.check_ffmpeg()
+        if args.protocol == "chromecast":
+            check_chromecast(args)
+        else:
+            media.check_ffmpeg("rtp_mpegts")
         region = None if args.pattern else media.capture(args.output)
         audio = None
         if args.audio:
             audio = "tone" if args.pattern else media.monitor()
-        sender = media.Sender(region, audio)
-    client, device = network.adapter(args.interface)
-    if args.command == "cast" and not args.keep_name:
-        try:
-            identity.advertise(device.get_iface(), args.name or identity.default_name())
-        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-            if args.name:
-                raise RuntimeError(f"Cannot set requested device name: {exc}") from exc
-            print(f"Warning: {exc} Continuing with the current Wi-Fi Direct name.", file=sys.stderr)
-    peers = network.discover(device, args.seconds, getattr(args, "target", None))
+    client, device, peers = find(args)
     peer = select_peer(peers, args)
     if peer is None:
         return 0
+    if isinstance(peer, discovery.Chromecast):
+        check_chromecast(args)
+        mode = chromecast.FULL_HD if args.full_hd else chromecast.HD
+        if args.buffered:
+            chromecast.mirror(peer, media.mp4_command(mode, region, audio))
+        else:
+            mirroring.mirror(peer, mode, *media.mirror_commands(mode, region, audio),
+                             media.mirror_rate(mode) * 1000, args.delay)
+        return 0
+    sender = media.Sender(region, audio)
     with socket.create_server(("0.0.0.0", network.RTSP_PORT), backlog=4) as listener:
         with network.connect(client, device, peer) as (local, check):
             with wfd.accept_tv(listener, local, check) as sock:
@@ -110,14 +222,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (("doctor", "check prerequisites without pairing"),
-                            ("scan", "list nearby Wi-Fi Direct peers"),
+                            ("scan", "list nearby Miracast and Chromecast TVs"),
                             ("cast", "mirror to a TV")):
         cmd = commands.add_parser(name, help=help_text)
         cmd.add_argument("--interface", help="P2P device, e.g. p2p-dev-wlan0")
         if name != "doctor":
+            cmd.add_argument("--protocol", choices=("auto", "miracast", "chromecast"), default="auto",
+                             help="kind of TV to look for (default: auto)")
             cmd.add_argument("--seconds", type=int, default=10, help="discovery time (1-120)")
         if name == "cast":
-            cmd.add_argument("target", nargs="?", help="TV MAC or exact name (default: menu)")
+            cmd.add_argument("target", nargs="?", help="exact TV name, Miracast MAC or Chromecast IP (default: menu)")
             names = cmd.add_mutually_exclusive_group()
             names.add_argument("--name", type=device_name, help="Wi-Fi Direct sender name (default: USER-xcast)")
             names.add_argument("--keep-name", action="store_true", help="reuse current Wi-Fi Direct name without sudo")
@@ -129,11 +243,19 @@ def main():
                                     help="prefer 1080p when supported (default)")
             resolution.add_argument("--720p", dest="full_hd", action="store_false",
                                     help="limit video to 720p for slower connections")
+            timing = cmd.add_mutually_exclusive_group()
+            timing.add_argument("--delay", type=int, default=mirroring.DEFAULT_DELAY, metavar="MS",
+                                help="Chromecast delay in ms, 50-2000. Raise it if playback stutters "
+                                     "(default: %(default)s)")
+            timing.add_argument("--buffered", action="store_true",
+                                help="Chromecast: play a buffered stream, seconds behind but smoother")
             cmd.add_argument("--audio", action="store_true", help="share system sound or a test tone")
-            cmd.add_argument("--debug", action="store_true", help="log RTSP messages")
+            cmd.add_argument("--debug", action="store_true", help="log RTSP or Chromecast messages")
     args = parser.parse_args()
     if not 1 <= getattr(args, "seconds", 10) <= 120:
         parser.error("--seconds must be between 1 and 120")
+    if not 50 <= getattr(args, "delay", 50) <= 2000:
+        parser.error("--delay must be between 50 and 2000")
     if getattr(args, "debug", False):
         logging.basicConfig(level=logging.DEBUG, format="%(name)s %(message)s")
     return run(args)
